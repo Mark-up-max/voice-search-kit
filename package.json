@@ -1,0 +1,33 @@
+{
+  "name": "voice-search-kit",
+  "version": "1.0.0",
+  "description": "Zero-dependency TypeScript wrapper & React hook for multilingual Web Speech API voice search.",
+  "main": "dist/index.js",
+  "module": "dist/index.mjs",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit"
+  },
+  "keywords": [
+    "voice-search",
+    "web-speech-api",
+    "speech-recognition",
+    "react-hook",
+    "typescript"
+  ],
+  "author": "Mark William Enguene Mbala <markmbala027@gmail.com>",
+  "license": "MIT",
+  "peerDependencies": {
+    "react": ">=18.0.0"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/react": "^18.0.0",
+    "typescript": "^5.0.0"
+  }
+}
