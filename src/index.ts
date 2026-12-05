@@ -5,6 +5,17 @@ export interface VoiceSearchOptions {
   interimResults?: boolean;
   /** Keep listening continuously. Defaults to false. */
   continuous?: boolean;
+  /**
+   * Minimum interval (ms) between interim result callbacks. Final results are
+   * always emitted immediately. Set to 0 to disable throttling. Defaults to 150.
+   */
+  throttleMs?: number;
+  /**
+   * Automatically restart recognition in continuous mode when the engine stops
+   * on its own (e.g. after silence). Disabled after a fatal error or an explicit
+   * stop/abort. Defaults to true.
+   */
+  autoRestart?: boolean;
   onResult?: (transcript: string, isFinal: boolean) => void;
   onError?: (error: VoiceSearchError) => void;
   onEnd?: () => void;
@@ -23,6 +34,15 @@ export interface VoiceSearchError {
   message: string;
 }
 
+export interface VoiceSearchController {
+  readonly supported: boolean;
+  /** Starts recognition. Returns false when already listening or on failure. */
+  start: () => boolean;
+  stop: () => void;
+  abort: () => void;
+  isListening: () => boolean;
+}
+
 type SpeechRecognitionCtor = new () => {
   lang: string;
   interimResults: boolean;
@@ -34,6 +54,16 @@ type SpeechRecognitionCtor = new () => {
   stop: () => void;
   abort: () => void;
 };
+
+const DEFAULT_THROTTLE_MS = 150;
+const RESTART_DELAY_MS = 250;
+
+const NON_RESTARTABLE: ReadonlySet<VoiceSearchErrorCode> = new Set([
+  "not-supported",
+  "not-allowed",
+  "audio-capture",
+  "network",
+]);
 
 function getSpeechRecognition(): SpeechRecognitionCtor | null {
   if (typeof window === "undefined") return null;
@@ -61,18 +91,23 @@ function mapError(error: string): VoiceSearchError {
   }
 }
 
-export function createVoiceSearch(options: VoiceSearchOptions = {}) {
+export function createVoiceSearch(
+  options: VoiceSearchOptions = {},
+): VoiceSearchController {
   const Ctor = getSpeechRecognition();
   if (!Ctor) {
     return {
       supported: false,
-      start: () =>
+      start: () => {
         options.onError?.({
           code: "not-supported",
           message: "Web Speech API is not supported in this browser.",
-        }),
+        });
+        return false;
+      },
       stop: () => {},
       abort: () => {},
+      isListening: () => false,
     };
   }
 
@@ -81,6 +116,73 @@ export function createVoiceSearch(options: VoiceSearchOptions = {}) {
   recognition.interimResults = options.interimResults ?? true;
   recognition.continuous = options.continuous ?? false;
 
+  const throttleMs = Math.max(0, options.throttleMs ?? DEFAULT_THROTTLE_MS);
+  const autoRestart = options.autoRestart ?? true;
+
+  let active = false;
+  let stopped = false;
+  let restartBlocked = false;
+
+  let lastInterimAt = 0;
+  let pendingInterim: string | null = null;
+  let flushTimer: ReturnType<typeof setTimeout> | null = null;
+  let restartTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearFlush() {
+    if (flushTimer !== null) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    pendingInterim = null;
+  }
+
+  function emitResult(transcript: string, isFinal: boolean) {
+    if (isFinal) {
+      clearFlush();
+      lastInterimAt = Date.now();
+      options.onResult?.(transcript, true);
+      return;
+    }
+
+    if (throttleMs === 0) {
+      options.onResult?.(transcript, false);
+      return;
+    }
+
+    const now = Date.now();
+    const elapsed = now - lastInterimAt;
+
+    if (elapsed >= throttleMs) {
+      lastInterimAt = now;
+      options.onResult?.(transcript, false);
+      return;
+    }
+
+    pendingInterim = transcript;
+    if (flushTimer === null) {
+      flushTimer = setTimeout(() => {
+        flushTimer = null;
+        lastInterimAt = Date.now();
+        if (pendingInterim !== null) {
+          const value = pendingInterim;
+          pendingInterim = null;
+          options.onResult?.(value, false);
+        }
+      }, throttleMs - elapsed);
+    }
+  }
+
+  function safeStart(): boolean {
+    if (active) return false;
+    try {
+      recognition.start();
+      active = true;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   recognition.onresult = (event: any) => {
     let transcript = "";
     let isFinal = false;
@@ -88,21 +190,77 @@ export function createVoiceSearch(options: VoiceSearchOptions = {}) {
       transcript += event.results[i][0].transcript;
       if (event.results[i].isFinal) isFinal = true;
     }
-    options.onResult?.(transcript.trim(), isFinal);
+    emitResult(transcript.trim(), isFinal);
   };
 
   recognition.onerror = (event: any) => {
-    options.onError?.(mapError(event.error));
+    const error = mapError(event.error);
+    if (NON_RESTARTABLE.has(error.code)) {
+      restartBlocked = true;
+      stopped = true;
+    }
+    options.onError?.(error);
   };
 
   recognition.onend = () => {
+    active = false;
+    clearFlush();
     options.onEnd?.();
+
+    if (
+      options.continuous &&
+      autoRestart &&
+      !stopped &&
+      !restartBlocked
+    ) {
+      if (restartTimer !== null) clearTimeout(restartTimer);
+      restartTimer = setTimeout(() => {
+        restartTimer = null;
+        if (!active && !stopped) safeStart();
+      }, RESTART_DELAY_MS);
+    }
+  };
+
+  const start = (): boolean => {
+    if (active) return false;
+    stopped = false;
+    restartBlocked = false;
+    return safeStart();
+  };
+
+  const stop = (): void => {
+    stopped = true;
+    if (restartTimer !== null) {
+      clearTimeout(restartTimer);
+      restartTimer = null;
+    }
+    clearFlush();
+    try {
+      recognition.stop();
+    } catch {
+      active = false;
+    }
+  };
+
+  const abort = (): void => {
+    stopped = true;
+    if (restartTimer !== null) {
+      clearTimeout(restartTimer);
+      restartTimer = null;
+    }
+    clearFlush();
+    try {
+      recognition.abort();
+    } catch {
+      active = false;
+    }
   };
 
   return {
     supported: true,
-    start: () => recognition.start(),
-    stop: () => recognition.stop(),
-    abort: () => recognition.abort(),
+    start,
+    stop,
+    abort,
+    isListening: () => active,
   };
 }
